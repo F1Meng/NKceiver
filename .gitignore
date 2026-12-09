@@ -5,6 +5,8 @@ build/
 dist/
 .venv/
 resources/
+/nkceiver-*-demo*/
+/nkceiver-*-demo*.zip
 weights/
 data/
 checkpoints/
