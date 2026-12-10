@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -260,52 +261,15 @@ def predict_features(checkpoints, phenotype, proportions, present):
     return _predict_model(model, len(metadata["class_names"]), phenotype, proportions, present)
 
 
-def format_predictions(units, probability, names, task):
+def format_predictions(units, probability, names):
     result = pd.DataFrame({"sample_id": units})
     for i, name in enumerate(names):
         result["P::" + name] = probability[:, i]
-    if task == "ici":
-        responder = probability[:, names.index("responder")]
-        result["responder_probability"] = responder
-        result["predicted_class"] = np.where(responder >= 0.5, "responder", "non_responder")
-        result["response_label"] = (responder >= 0.5).astype(int)
-    else:
-        predicted = (
-            (probability[:, 1] >= 0.5).astype(int) if len(names) == 2 else probability.argmax(1)
-        )
-        result["predicted_class"] = np.asarray(names)[predicted]
-        if task == "covid":
-            result["severe_or_critical_probability"] = probability[
-                :, names.index("severe_or_critical")
-            ]
-            result["severity_binary_label"] = (
-                result["severe_or_critical_probability"] >= 0.5
-            ).astype(int)
-    valid = np.isfinite(probability).all(1)
-    result["prediction_status"] = np.where(valid, "predicted", "insufficient_state_support")
-    result.loc[~valid, "predicted_class"] = None
-    for column in ("response_label", "severity_binary_label"):
-        if column in result:
-            result[column] = result[column].astype("Int64")
-            result.loc[~valid, column] = pd.NA
-    order = np.argsort(-probability, axis=1, kind="stable")
-    if len(names) == 2:
-        order[probability[:, 0] == probability[:, 1]] = [1, 0]
-    result["prediction_ranking"] = [
-        json.dumps(
-            [
-                {
-                    "class": names[int(k)],
-                    "probability": float(probability[i, k]),
-                    "rank": int(j + 1),
-                }
-                for j, k in enumerate(row)
-            ]
-            if valid[i]
-            else []
-        )
-        for i, row in enumerate(order)
-    ]
+    predicted = (
+        (probability[:, 1] >= 0.5).astype(int) if len(names) == 2 else probability.argmax(1)
+    )
+    result["predicted_class"] = np.asarray(names)[predicted]
+    result.loc[~np.isfinite(probability).all(1), "predicted_class"] = None
     return result
 
 
@@ -368,326 +332,91 @@ def _integrate_batch(model, checkpoint, phenotype, proportions, present, targets
 
 
 def predict_h5ad(
-    source, bundle, task, output, sample_key, counts_key="X", patient_key=None, explain=True
+    source, bundle, task, output, sample_key=None, counts_key="X", patient_key=None
 ):
-    import anndata as ad
-
-    bundle, output = (Path(bundle), Path(output))
-    config, annotator, model, checkpoint = load_bundle(bundle, task)
-    state_names = config["state_names"]
-    n_states = len(state_names)
-    adata = ad.read_h5ad(source)
-    counts = _prepare_counts(adata, config, sample_key, counts_key, patient_key)
-    state, _ = annotate_counts(counts, annotator)
-    units, n_cells, proportions, phenotype, _ = aggregate_counts(
-        counts, state, adata.obs[sample_key].astype(str), n_states=n_states
-    )
-    valid = n_cells >= config.get("min_state_cells", 1)
-    probability = _predict_model(model, len(config["class_names"]), phenotype, proportions, valid)
-    predictions = format_predictions(units, probability, config["class_names"], task)
-    predictions["n_NK_cells"] = n_cells.sum(1)
-    predictions["below_training_minimum_50_cells"] = n_cells.sum(1) < 50
-    output.mkdir(parents=True, exist_ok=False)
-    predictions.to_csv(output / "predictions.csv", index=False)
-    if patient_key is not None:
-        sample_to_patient = (
-            adata.obs.groupby(sample_key, observed=True)[patient_key].first().astype(str)
-        )
-        sample_to_patient.index = sample_to_patient.index.astype(str)
-        probabilities = pd.DataFrame(probability, index=units, columns=config["class_names"])
-        probabilities["patient_id"] = sample_to_patient.reindex(units).to_numpy()
-        pooled = probabilities.groupby("patient_id")[config["class_names"]].mean()
-        patient_predictions = format_predictions(
-            pooled.index, pooled.to_numpy(), config["class_names"], task
-        ).rename(columns={"sample_id": "patient_id"})
-        patient_predictions.to_csv(output / "patient_predictions.csv", index=False)
-
-    composition = pd.DataFrame(
-        {
-            "sample_id": np.repeat(units, n_states),
-            "HNKA_L3": np.tile(state_names, len(units)),
-            "state_index": np.tile(np.arange(n_states), len(units)),
-            "n_cells": n_cells.ravel(),
-            "proportion": proportions.ravel(),
-            "presence": (n_cells > 0).ravel(),
-            "valid_for_model": valid.ravel(),
-            "min_state_cells": config.get("min_state_cells", 1),
-        }
-    )
-    composition = composition.sort_values(
-        ["sample_id", "proportion", "state_index"], ascending=[True, False, True]
-    )
-    composition["rank"] = composition.groupby("sample_id").cumcount() + 1
-    composition.to_csv(output / "state_composition.csv", index=False)
-    if patient_key is not None:
-        c = composition.assign(patient_id=composition.sample_id.map(sample_to_patient))
-        pc = c.groupby(["patient_id", "HNKA_L3", "state_index"], as_index=False).agg(
-            n_cells=("n_cells", "sum"),
-            model_mean_sample_proportion=("proportion", "mean"),
-            presence=("presence", "max"),
-        )
-        pc["proportion"] = pc.n_cells / pc.groupby("patient_id").n_cells.transform("sum")
-        pc = pc.sort_values(
-            ["patient_id", "proportion", "state_index"], ascending=[True, False, True]
-        )
-        pc["rank"] = pc.groupby("patient_id").cumcount() + 1
-        pc.to_csv(output / "patient_state_composition.csv", index=False)
-    if explain and config.get("format_version") == 3:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model.to(device)
-        targets = probability.argmax(1) if task == "disease" else np.ones(len(units), dtype=int)
-        if task == "disease" and patient_key is not None:
-            target_map = pd.Series(pooled.to_numpy().argmax(1), index=pooled.index)
-            targets = target_map.reindex(sample_to_patient.reindex(units).to_numpy()).to_numpy()
-        records = []
-        explain_ids = np.flatnonzero(np.isfinite(probability).all(1))
-        if not len(explain_ids):
-            return predictions
-        for start in range(0, len(explain_ids), 8):
-            batch = explain_ids[start : start + 8]
-            contributions = _integrate_batch(
-                model,
-                checkpoint,
-                phenotype[batch],
-                proportions[batch],
-                valid[batch],
-                targets[batch],
-            )
-            for index, unit in enumerate(units[batch]):
-                target_name = config["class_names"][targets[batch[index]]]
-                for state_index in range(n_states):
-                    records.append(
-                        dict(
-                            sample_id=unit,
-                            HNKA_L3=state_names[state_index],
-                            target_class=target_name,
-                            P_contribution=float(contributions["P"][index, state_index]),
-                            M_contribution=float(contributions["M"][index, state_index]),
-                            total_contribution=float(
-                                contributions["P"][index, state_index]
-                                + contributions["M"][index, state_index]
-                            ),
-                            presence=bool(n_cells[batch[index], state_index] > 0),
-                            valid_for_model=bool(valid[batch[index], state_index]),
-                            reference_probability=float(
-                                contributions["reference_probability"][index]
-                            ),
-                            target_probability=float(contributions["target_probability"][index]),
-                            completeness_error=float(contributions["completeness_error"][index]),
-                        )
-                    )
-        table = pd.DataFrame(records).sort_values(
-            ["sample_id", "total_contribution"], ascending=[True, False]
-        )
-        table["signed_rank"] = table.groupby("sample_id").cumcount() + 1
-        if checkpoint["config"]["feature"] == "M":
-            table = table.drop(columns="P_contribution")
-        table["attribution_quality_pass"] = table.completeness_error.abs() <= 0.005
-        table.to_csv(output / "state_contributions.csv", index=False)
-        if patient_key is not None:
-            table["patient_id"] = table.sample_id.map(sample_to_patient)
-            columns = [
-                c
-                for c in [
-                    "P_contribution",
-                    "M_contribution",
-                    "total_contribution",
-                    "reference_probability",
-                    "target_probability",
-                    "completeness_error",
-                ]
-                if c in table
-            ]
-            pt = table.groupby(["patient_id", "HNKA_L3", "target_class"], as_index=False)[
-                columns
-            ].mean()
-            pt = pt.sort_values(["patient_id", "total_contribution"], ascending=[True, False])
-            pt["signed_rank"] = pt.groupby("patient_id").cumcount() + 1
-            quality = (
-                table.groupby(["patient_id", "HNKA_L3", "target_class"])
-                .completeness_error.agg(lambda x: float(x.abs().max()))
-                .rename("max_sample_completeness_error")
-                .reset_index()
-            )
-            pt = pt.merge(
-                quality, on=["patient_id", "HNKA_L3", "target_class"], validate="one_to_one"
-            )
-            pt["attribution_quality_pass"] = pt.max_sample_completeness_error <= 0.005
-            pt.to_csv(output / "patient_state_contributions.csv", index=False)
-        (output / "attribution_method.json").write_text(
-            json.dumps(
-                {
-                    "model_input": checkpoint["config"]["feature"],
-                    "method": "integrated gradients of target probability with respect to state expression, fixed validity mask",
-                    "reference": "training-only state phenotype means restricted to valid states; composition is not adata predictive input",
-                    "absence_contribution": "not attributed; presence held fixed",
-                    "integration_steps": "64, retry 256 then refine failed samples contributions 1024/4096; quality flag requires residual <= 0.005",
-                },
-                indent=2,
-            )
-        )
-    return predictions
-
-
-def _write_report(output, donor, task, prediction, states, top_k):
-    shown = states[states.n_cells > 0]
-    shown = shown if top_k is None else shown.head(top_k)
-    lines = [
-        f"# Donor prediction: {donor}",
-        f"Task: {task}. Predicted class: {prediction.predicted_class.iloc[0]}. Status: {prediction.prediction_status.iloc[0]}.",
-        f"Eligible NK cells: {int(states.n_cells.sum())}. States observed: {int((states.n_cells > 0).sum())}; states used by at least one sample: {int(states.used_in_model.sum())}.",
-        "",
-        "| Proportion rank | State | Cells | Proportion | Used | Signed contribution | Contribution rank |",
-        "|---:|---|---:|---:|---|---:|---:|",
-    ]
-    for row in shown.itertuples():
-        lines.append(
-            f"| {row.proportion_rank} | {row.state} | {row.n_cells} | {row.proportion:.2%} | {row.used_in_model} | "
-            + (
-                f"{row.signed_contribution:+.5f} | {row.contribution_rank} |"
-                if pd.notna(row.signed_contribution)
-                else "not attributed | — |"
-            )
-        )
-    attributed = states[states.used_in_model & states.signed_contribution.notna()]
-    if len(attributed):
-        row = attributed.iloc[0]
-        lines += [
-            "",
-            f"Explanation target: {row.explanation_target}. Target probability: {row.target_probability:.6f}; training-reference probability: {row.reference_probability:.6f}.",
-            f"Integrated-gradient numerical quality passed: {bool(attributed.attribution_quality_pass.all())}.",
-        ]
-    lines += [
-        "",
-        (
-            "Proportions use all eligible input NK cells, including cells in low-support states. "
-            "Proportion rank and contribution rank are computed independently. "
-            "Contribution rank sorts signed values from positive to negative; "
-            "absolute_contribution_rank separately measures magnitude."
-        ),
-        (
-            "Signed contributions are integrated gradients relative to the training reference, "
-            "with the state-support mask held fixed. Contributions are reported for supported states."
-        ),
-        (
-            "For multiple original samples from this donor, prediction and contributions are "
-            "averaged over usable samples; proportions pool all eligible cells. "
-            "The two summaries therefore use different, explicitly defined weighting."
-        ),
-    ]
-    (output / "report.md").write_text("\n".join(lines) + "\n")
-
-
-def predict_donor(
-    source, bundle, task, output, sample_key=None, patient_key=None, counts_key="X", top_k=None
-):
-    import tempfile
     import anndata as ad
 
     output = Path(output)
     if output.exists():
         raise FileExistsError(output)
-    with tempfile.TemporaryDirectory(prefix="nkceiver-donor-") as temp:
-        temp = Path(temp)
-        adata = ad.read_h5ad(source)
+    config, annotator, model, checkpoint = load_bundle(bundle, task)
+    state_names = config["state_names"]
+    class_names = config["class_names"]
+    n_states = len(state_names)
+    adata = ad.read_h5ad(source)
+    if sample_key is None:
         if patient_key is not None:
-            if (
-                patient_key not in adata.obs
-                or adata.obs[patient_key].isna().any()
-                or adata.obs[patient_key].astype(str).nunique() != 1
-            ):
-                raise ValueError("Supply exactly one donor for the compact donor interface")
-            donor = str(adata.obs[patient_key].iloc[0])
+            sample_key = patient_key
         else:
-            donor = "input_donor"
-        if sample_key is None:
-            adata.obs["__nkceiver_sample"] = "sample"
             sample_key = "__nkceiver_sample"
-        adata.obs["__nkceiver_donor"] = donor
-        adata.write_h5ad(temp / "input.h5ad")
-        predict_h5ad(
-            temp / "input.h5ad",
-            bundle,
-            task,
-            temp / "detailed",
-            sample_key,
-            counts_key,
-            "__nkceiver_donor",
-            True,
+            adata.obs[sample_key] = "input_sample"
+    counts = _prepare_counts(adata, config, sample_key, counts_key, patient_key)
+    state, _ = annotate_counts(counts, annotator)
+    units, n_cells, proportions, phenotype, _ = aggregate_counts(
+        counts, state, adata.obs[sample_key].astype(str), n_states=n_states
+    )
+    valid = n_cells >= config["min_state_cells"]
+    probability = _predict_model(model, len(class_names), phenotype, proportions, valid)
+    predictions = format_predictions(units, probability, class_names)
+    targets = probability.argmax(1) if task == "disease" else np.ones(len(units), dtype=int)
+    if patient_key is not None:
+        sample_to_patient = (
+            adata.obs.groupby(sample_key, observed=True)[patient_key].first().astype(str)
         )
-        details = temp / "detailed"
-        prediction = pd.read_csv(details / "patient_predictions.csv")
-        prediction.insert(1, "task", task)
-        keep = (
-            ["patient_id", "task", "predicted_class"]
-            + [c for c in prediction if c.startswith("P::")]
-            + ["prediction_status"]
+        sample_to_patient.index = sample_to_patient.index.astype(str)
+        probabilities = pd.DataFrame(probability, index=units, columns=class_names)
+        probabilities["donor_id"] = sample_to_patient.reindex(units).to_numpy()
+        pooled = probabilities.groupby("donor_id")[class_names].mean()
+        predictions = format_predictions(
+            pooled.index, pooled.to_numpy(), class_names
+        ).rename(columns={"sample_id": "donor_id"})
+        if task == "disease":
+            target_map = pd.Series(pooled.to_numpy().argmax(1), index=pooled.index)
+            targets = target_map.reindex(sample_to_patient.reindex(units).to_numpy()).to_numpy()
+
+    usable = np.isfinite(probability).all(1)
+    if not usable.all():
+        warnings.warn(
+            f"{int((~usable).sum())} sample(s) have no state meeting the cell threshold; "
+            "their predictions and contributions are missing.",
+            RuntimeWarning,
+            stacklevel=2,
         )
-        prediction = prediction[keep].rename(columns={"patient_id": "donor_id"})
-        composition = pd.read_csv(details / "patient_state_composition.csv")
-        sample_composition = pd.read_csv(details / "state_composition.csv")
-        valid = (
-            sample_composition.groupby("HNKA_L3")
-            .valid_for_model.agg(["any", "mean"])
-            .rename(columns={"any": "used_in_model", "mean": "valid_sample_fraction"})
+    values = np.full((len(units), n_states), np.nan, dtype=np.float64)
+    model.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    explain_ids = np.flatnonzero(usable)
+    for start in range(0, len(explain_ids), 8):
+        batch = explain_ids[start : start + 8]
+        contributions = _integrate_batch(
+            model, checkpoint, phenotype[batch], proportions[batch], valid[batch], targets[batch]
         )
-        states = (
-            composition[["HNKA_L3", "state_index", "n_cells", "proportion", "rank"]]
-            .rename(columns={"HNKA_L3": "state", "rank": "proportion_rank"})
-            .merge(valid, left_on="state", right_index=True, validate="one_to_one")
-        )
-        contribution_path = details / "patient_state_contributions.csv"
-        if contribution_path.exists():
-            contributions = pd.read_csv(contribution_path).rename(
-                columns={
-                    "HNKA_L3": "state",
-                    "target_class": "explanation_target",
-                    "total_contribution": "signed_contribution",
-                }
+        values[batch] = contributions["M"] + contributions["P"]
+        if np.any(np.abs(contributions["completeness_error"]) > 0.005):
+            warnings.warn(
+                "Integrated-gradient completeness error exceeds 0.005 for "
+                + ", ".join(units[batch][np.abs(contributions["completeness_error"]) > 0.005]),
+                RuntimeWarning,
+                stacklevel=2,
             )
-            columns = [
-                "state",
-                "explanation_target",
-                "signed_contribution",
-                "reference_probability",
-                "target_probability",
-                "attribution_quality_pass",
-                "max_sample_completeness_error",
-            ]
-            states = states.merge(
-                contributions[columns], on="state", how="left", validate="one_to_one"
-            )
-        else:
-            for column in (
-                "signed_contribution",
-                "reference_probability",
-                "target_probability",
-                "max_sample_completeness_error",
-            ):
-                states[column] = np.nan
-            states["explanation_target"] = {"ici": "responder", "covid": "severe_or_critical"}.get(
-                task
-            )
-            states["attribution_quality_pass"] = False
-        states.loc[~states.used_in_model, "signed_contribution"] = np.nan
-        states["positive_contribution"] = states.signed_contribution.clip(lower=0)
-        states["negative_contribution"] = states.signed_contribution.clip(upper=0)
-        states["contribution_rank"] = states.signed_contribution.rank(
-            ascending=False, method="first"
-        ).astype("Int64")
-        states["absolute_contribution_rank"] = (
-            states.signed_contribution.abs().rank(ascending=False, method="first").astype("Int64")
+    target_names = np.asarray(class_names, dtype=object)[targets]
+    target_names[~usable] = None
+    table = pd.DataFrame(
+        {
+            "sample_id": np.repeat(units, n_states),
+            "nk_state": np.tile(state_names, len(units)),
+            "target_class": np.repeat(target_names, n_states),
+            "contribution": values.ravel(),
+        }
+    )
+    if patient_key is not None:
+        table["donor_id"] = table.sample_id.map(sample_to_patient)
+        table = table.groupby(["donor_id", "nk_state"], sort=False, as_index=False).agg(
+            target_class=("target_class", "first"), contribution=("contribution", "mean")
         )
-        states["model_status"] = np.where(
-            states.used_in_model, "observed_expression_used", "excluded_by_attention_mask"
-        )
-        states.insert(0, "donor_id", donor)
-        states = states.sort_values(["proportion_rank", "state_index"]).drop(columns="state_index")
-        output.mkdir(parents=True)
-        prediction.to_csv(output / "prediction.csv", index=False)
-        states.to_csv(output / "states.csv", index=False)
-        _write_report(output, donor, task, prediction, states, top_k)
-    return (prediction, states)
+    output.mkdir(parents=True, exist_ok=False)
+    predictions.to_csv(output / "predictions.csv", index=False)
+    table.to_csv(output / "state_contributions.csv", index=False)
+    return predictions, table
 
 
 def main():
@@ -698,25 +427,19 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sample-key")
     parser.add_argument(
-        "--patient-key", help="Optional patient ID for equal averaging of sample probabilities"
+        "--patient-key", help="Donor ID for equal averaging of usable sample predictions"
     )
     parser.add_argument("--counts-key", default="X", help="X or name of the raw-count layer")
-    parser.add_argument(
-        "--top-k",
-        type=int,
-        help="Limit observed-state rows in the report only; the state table remains complete",
-    )
     args = parser.parse_args()
     torch.set_num_threads(4)
-    predict_donor(
+    predict_h5ad(
         args.input,
         args.bundle,
         args.task,
         args.output,
         args.sample_key,
-        args.patient_key,
         args.counts_key,
-        args.top_k,
+        args.patient_key,
     )
 
 

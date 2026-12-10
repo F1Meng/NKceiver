@@ -6,6 +6,8 @@ NKceiver predicts disease class, COVID-19 severity and ICI response from single-
 
 Python 3.11.
 
+No specific non-standard hardware is required.
+
 ```bash
 git clone https://github.com/F1Meng/NKceiver.git
 cd NKceiver
@@ -16,7 +18,7 @@ Normally, this installation takes about 10 to 20 minutes.
 
 ## Model weights
 
-Download the shared annotator and selected task bundle from [NKceiver](https://huggingface.co/F1Meng/NKceiver):
+Request access on the [NKceiver resource page](https://huggingface.co/F1Meng/NKceiver), then download the shared annotator and selected task bundle:
 
 ```text
 resources/NKceiver/weights/
@@ -30,34 +32,33 @@ The task is `disease`, `covid` or `ici`.
 
 ## Demo
 
-Synthetic disease classification example: [GitHub Releases](https://github.com/F1Meng/NKceiver/releases).
+Disease classification using 2,562 NK cells from ten donors across ten classes in the Unseen patients cohort.
+
+Download [nkceiver-disease-demo.zip](https://github.com/F1Meng/NKceiver/releases/tag/demo-disease-v2) from the release's **Assets** into the repository directory.
 
 ```bash
-unzip nkceiver-disease-demo-v1.0.0.zip
-nkceiver-predict --input nkceiver-disease-demo/synthetic_donor.h5ad \
+unzip nkceiver-disease-demo.zip
+nkceiver-predict --input nkceiver-disease-demo/donors.h5ad \
   --bundle nkceiver-disease-demo/weights --task disease --counts-key X \
   --sample-key sample_id --patient-key donor_id --output results/demo
 ```
 
 The demo takes approximately 1–2 minutes on the tested system.
 
-Results are saved to `results/demo/`: `prediction.csv` contains class probabilities and the predicted class, `states.csv` contains NK-state contributions, and `report.md` summarizes the results.
+Results are saved to `results/demo/`: `predictions.csv` contains one row per donor with class probabilities (`P::<class>`) and the predicted class; `state_contributions.csv` contains the signed Integrated Gradients contribution of each `nk_state` to the target class. Reference disease labels are stored in `donors.h5ad` under `obs["disease_condition"]`.
 
 ## Usage
 
-Provide an H5AD file containing one donor's NK cells:
-
-- Raw counts in `X` or a named layer.
-- Unique gene symbols in `var_names`, covering all genes in the selected `bundle.json`.
-- Unique cell identifiers and nonzero counts on the model gene panel for each cell.
-- For multiple samples, `sample_id` and `donor_id` columns in `obs`.
+Provide an H5AD file with raw NK-cell counts in `X` or a named layer, gene symbols in `var_names`, and sample/donor identifiers in `obs`.
 
 ```bash
 nkceiver-predict --input donor_NK.h5ad --bundle resources/NKceiver/weights \
   --task disease --counts-key X --output results/donor
 ```
 
-For multiple samples, add `--sample-key sample_id --patient-key donor_id`.
+Use `--sample-key sample_id` for sample-level results. Adding `--patient-key donor_id` outputs donor-level probabilities and contributions, averaged equally across usable samples.
+
+Disease contributions target the predicted class; COVID-19 and ICI contributions target `severe_or_critical` and `responder`, respectively.
 
 ## Citation
 

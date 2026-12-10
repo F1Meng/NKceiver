@@ -57,13 +57,13 @@ def transfer(counts, checkpoint, batch_size=512, device=None, return_coordinates
         similarity = 2 * queryz @ zs.T - normz[None, :]
         values, indices = similarity.topk(k, dim=1)
         weights = torch.softmax((values - values[:, 0, None]) / max(z.shape[1] * 0.1, 1), dim=1)
-        coordinate = queryz * zstd + zmean
         probabilities = torch.zeros((len(xx), len(checkpoint["state_names"])), device=device)
         probabilities.scatter_add_(1, labels[indices], weights)
         conf, pred = probabilities.max(1)
         results.append(pred.cpu().numpy())
         confidence.append(conf.cpu().numpy())
         if return_coordinates:
+            coordinate = queryz * zstd + zmean
             coordinates.append(coordinate.cpu().numpy())
     result = (np.concatenate(results), np.concatenate(confidence))
     return (*result, np.concatenate(coordinates)) if return_coordinates else result
