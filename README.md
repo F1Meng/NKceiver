@@ -34,7 +34,7 @@ The task is `disease`, `covid` or `ici`.
 
 Disease classification using 2,562 NK cells from ten donors across ten classes in the Unseen patients cohort.
 
-Download [nkceiver-disease-demo.zip](https://github.com/F1Meng/NKceiver/releases/tag/demo-disease-v2) from the release's **Assets** into the repository directory.
+Download [nkceiver-disease-demo.zip](https://github.com/F1Meng/NKceiver/releases/download/demo/nkceiver-disease-demo.zip) into the repository directory.
 
 ```bash
 unzip nkceiver-disease-demo.zip
